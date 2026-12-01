@@ -162,9 +162,12 @@ export class LogicMonitorClient {
     try {
       response = await fetch(url.toString(), options);
       if (response.status === 401 && gatewayBearer && retryOn401) {
-        // The gateway refused its token (revoked or expired early): sign in again once.
-        this.gatewayToken!.invalidate(gatewayBearer);
-        return await this.request<T>(method, path, body, params, false);
+        // The gateway refused its token (revoked or expired early): sign in again once,
+        // unless that token was already a replacement (see GatewayTokenSource.rejected).
+        const fresh = await this.gatewayToken!.rejected(gatewayBearer).catch(() => undefined);
+        if (fresh && fresh !== gatewayBearer) {
+          return await this.request<T>(method, path, body, params, false);
+        }
       }
       data = await response.json();
 

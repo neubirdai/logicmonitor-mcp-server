@@ -47,6 +47,8 @@ const FAIL_BACKOFF_MS = 60_000;
 export class GatewayTokenSource {
   private token = '';
   private expiresAt = 0;
+  // Set when token was fetched because the one before it was rejected.
+  private replacement = false;
   private useGet = false;
   private inflight?: Promise<string>;
   private failedAt = 0;
@@ -61,21 +63,34 @@ export class GatewayTokenSource {
   async get(): Promise<string> {
     const now = this.now();
     if (this.token && now + REFRESH_SKEW_MS < this.expiresAt) return this.token;
-    if (this.failErr && now - this.failedAt < FAIL_BACKOFF_MS) throw this.failErr;
+    return this.fetch(false);
+  }
+
+  /**
+   * Reports that the gateway answered tok with 401 and returns the token to
+   * retry with, or undefined for none. A token that was itself fetched to
+   * replace a rejected one is not replaced again before it expires: a second
+   * 401 in a row says the token is not the problem, and signing in on every
+   * request would spend the token API's rate limit.
+   */
+  async rejected(tok: string): Promise<string | undefined> {
+    if (this.token !== tok) return this.get();
+    if (this.replacement) return undefined;
+    this.token = '';
+    return this.fetch(true);
+  }
+
+  private fetch(replacement: boolean): Promise<string> {
     if (!this.inflight) {
-      this.inflight = this.fetchToken().finally(() => {
+      if (this.failErr && this.now() - this.failedAt < FAIL_BACKOFF_MS) return Promise.reject(this.failErr);
+      this.inflight = this.fetchToken(replacement).finally(() => {
         this.inflight = undefined;
       });
     }
     return this.inflight;
   }
 
-  /** Drops tok if it is still the cached token. */
-  invalidate(tok: string): void {
-    if (this.token === tok) this.token = '';
-  }
-
-  private async fetchToken(): Promise<string> {
+  private async fetchToken(replacement: boolean): Promise<string> {
     const now = this.now();
     try {
       let res = await this.call(this.useGet ? 'GET' : 'POST');
@@ -92,6 +107,7 @@ export class GatewayTokenSource {
       const { token, expiresAt } = parseToken(text, now);
       this.token = token;
       this.expiresAt = expiresAt;
+      this.replacement = replacement;
       this.failErr = undefined;
       return token;
     } catch (e) {

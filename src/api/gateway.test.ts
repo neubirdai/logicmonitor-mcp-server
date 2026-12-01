@@ -84,8 +84,7 @@ describe('GatewayTokenSource', () => {
       c.method === 'POST' ? { status: 405, body: '' } : { status: 200, body: { access_token: 't', expires_in: 3600 } });
     const src = new GatewayTokenSource(cfg, fn);
     expect(await src.get()).toBe('t');
-    src.invalidate('t');
-    await src.get();
+    await src.rejected('t');
     expect(calls.map((c) => c.method)).toEqual(['POST', 'GET', 'GET']);
   });
 
@@ -154,6 +153,32 @@ describe('LogicMonitorClient behind a gateway', () => {
     const api = calls.filter((c) => c.url !== 'https://apim/token');
     expect(api.map((c) => c.headers.Authorization)).toEqual(['Bearer t1', 'Bearer t2']);
     expect(api.every((c) => c.headers[KEY] === 'k')).toBe(true);
+  });
+
+  it('does not sign in again when a replacement token is rejected too', async () => {
+    let tokens = 0;
+    const { fn, calls } = fakeFetch((c) => {
+      if (c.url === 'https://apim/token') {
+        tokens++;
+        return { status: 200, body: { access_token: `t${tokens}`, expires_in: 3600 } };
+      }
+      return { status: 401, body: { errorMessage: 'not subscribed' } };
+    });
+    global.fetch = fn;
+    const client = new LogicMonitorClient({
+      company: '',
+      bearerToken: '',
+      gateway: {
+        apiUrl: 'https://apim/lm/santaba/rest',
+        portalUrl: '',
+        token: { url: 'https://apim/token', username: 'u', password: 'p' },
+      },
+    });
+    for (let i = 0; i < 4; i++) {
+      await expect(client.getDevice(1)).rejects.toThrow(/401/);
+    }
+    expect(tokens).toBe(2);
+    expect(calls.filter((c) => c.url !== 'https://apim/token')).toHaveLength(5);
   });
 
   it('is unchanged without a gateway', async () => {
