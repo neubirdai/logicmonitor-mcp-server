@@ -201,7 +201,9 @@ function parseOAuthConfig(address: string): OAuthConfig | undefined {
  * Validate configuration
  */
 export function validateConfig(config: ServerConfig): void {
-  if (!config.lmCompany || !config.lmBearerToken) {
+  // Behind an API gateway (LM_API_URL) the gateway holds LogicMonitor's
+  // credential, so neither LM_COMPANY nor LM_BEARER_TOKEN is needed.
+  if (!lmConfigured(config.lmCompany, config.lmBearerToken)) {
     console.error('❌ Error: LogicMonitor credentials are required');
     console.error('');
     console.error('   Option 1: Environment variables (recommended)');
@@ -371,3 +373,8 @@ For more information, see README.md
 `);
 }
 
+
+/** Whether LogicMonitor can be called: a portal and bearer token, or an API gateway. */
+export function lmConfigured(company: string | undefined, bearerToken: string | undefined): boolean {
+  return (!!company && !!bearerToken) || !!(process.env.LM_API_URL || '').trim();
+}

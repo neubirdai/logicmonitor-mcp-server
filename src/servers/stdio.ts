@@ -10,6 +10,7 @@ import { LogicMonitorClient } from '../api/client.js';
 import { LogicMonitorHandlers } from '../api/handlers.js';
 import { getLogicMonitorTools } from '../api/tools.js';
 import { createServer } from './server.js';
+import { lmConfigured } from '../utils/core/cli-config.js';
 
 export interface StdioConfig {
   version: string;
@@ -31,10 +32,10 @@ export async function startStdioTransport(config: StdioConfig): Promise<void> {
   let lmClient: LogicMonitorClient | undefined;
   let lmHandlers: LogicMonitorHandlers | undefined;
 
-  if (lmCompany && lmBearerToken) {
+  if (lmConfigured(lmCompany, lmBearerToken)) {
     lmClient = new LogicMonitorClient({
-      company: lmCompany,
-      bearerToken: lmBearerToken,
+      company: lmCompany ?? '',
+      bearerToken: lmBearerToken ?? '',
     });
     lmHandlers = new LogicMonitorHandlers(lmClient);
     console.error('✅ LogicMonitor credentials configured');
