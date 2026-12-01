@@ -39,20 +39,72 @@ export function gatewayFromEnv(env: NodeJS.ProcessEnv = process.env): GatewayCon
   return cfg;
 }
 
+// A token is replaced REFRESH_SKEW_MS before it expires, or half way through
+// one that lasts less than twice that.
 const REFRESH_SKEW_MS = 5 * 60_000;
 const DEFAULT_TTL_MS = 55 * 60_000;
+// A failed sign-in is held FAIL_BACKOFF_MS, or AUTH_FAIL_BACKOFF_MS when the
+// username, password or key is refused (401/403), doubling with each failure
+// in a row up to FAIL_BACKOFF_MAX_MS: a wrong password costs at most 5 token
+// calls in its first hour and 4 an hour after.
 const FAIL_BACKOFF_MS = 60_000;
+const AUTH_FAIL_BACKOFF_MS = 5 * 60_000;
+const FAIL_BACKOFF_MAX_MS = 15 * 60_000;
+// A token fetched to replace a rejected one is not replaced again for this long.
+const REPLACEMENT_HOLD_MS = 15 * 60_000;
+
+/** How long the n-th failed sign-in in a row is held. */
+export function failBackoffMs(status: number, n: number): number {
+  let d = status === 401 || status === 403 ? AUTH_FAIL_BACKOFF_MS : FAIL_BACKOFF_MS;
+  for (let i = 1; i < n && d < FAIL_BACKOFF_MAX_MS; i++) d *= 2;
+  return Math.min(d, FAIL_BACKOFF_MAX_MS);
+}
+
+/** When a token expiring at exp is replaced (at least 10s from now). */
+export function refreshAt(now: number, exp: number): number {
+  const life = exp - now;
+  return now + Math.max(life - Math.min(REFRESH_SKEW_MS, life / 2), 10_000);
+}
+
+class GatewayTokenError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+  }
+}
+
+const shared = new Map<string, GatewayTokenSource>();
+
+/**
+ * The one token source for this sign-in, so every client in the server shares
+ * its token, backoff and rate-limit care instead of each signing in.
+ */
+export function sharedGatewayTokenSource(cfg: GatewayConfig): GatewayTokenSource {
+  const key = JSON.stringify([cfg.token, cfg.authHeader]);
+  let src = shared.get(key);
+  if (!src) {
+    src = new GatewayTokenSource(cfg);
+    shared.set(key, src);
+  }
+  return src;
+}
+
+/** Forgets the shared sources (tests). */
+export function resetSharedGatewayTokenSources(): void {
+  shared.clear();
+}
 
 /** Fetches and caches the gateway's token; one sign-in at a time. */
 export class GatewayTokenSource {
   private token = '';
-  private expiresAt = 0;
-  // Set when token was fetched because the one before it was rejected.
-  private replacement = false;
+  private refreshAt = 0;
+  // When token was fetched because the one before it was rejected.
+  private replacedAt?: number;
   private useGet = false;
   private inflight?: Promise<string>;
   private failedAt = 0;
   private failErr?: Error;
+  private failWait = 0;
+  private fails = 0;
 
   constructor(
     private readonly cfg: GatewayConfig,
@@ -62,27 +114,28 @@ export class GatewayTokenSource {
 
   async get(): Promise<string> {
     const now = this.now();
-    if (this.token && now + REFRESH_SKEW_MS < this.expiresAt) return this.token;
+    if (this.token && now < this.refreshAt) return this.token;
     return this.fetch(false);
   }
 
   /**
    * Reports that the gateway answered tok with 401 and returns the token to
-   * retry with, or undefined for none. A token that was itself fetched to
-   * replace a rejected one is not replaced again before it expires: a second
-   * 401 in a row says the token is not the problem, and signing in on every
-   * request would spend the token API's rate limit.
+   * retry with, or undefined for none. A token fetched to replace a rejected
+   * one less than REPLACEMENT_HOLD_MS ago is not replaced again: a 401 that
+   * soon says the token is not the problem, and signing in on every request
+   * would spend the token API's rate limit. After that, a 401 (tokens that end
+   * sooner than they say, or a revoked token) gets a new token as usual.
    */
   async rejected(tok: string): Promise<string | undefined> {
     if (this.token !== tok) return this.get();
-    if (this.replacement) return undefined;
+    if (this.replacedAt !== undefined && this.now() - this.replacedAt < REPLACEMENT_HOLD_MS) return undefined;
     this.token = '';
     return this.fetch(true);
   }
 
   private fetch(replacement: boolean): Promise<string> {
     if (!this.inflight) {
-      if (this.failErr && this.now() - this.failedAt < FAIL_BACKOFF_MS) return Promise.reject(this.failErr);
+      if (this.failErr && this.now() - this.failedAt < this.failWait) return Promise.reject(this.failErr);
       this.inflight = this.fetchToken(replacement).finally(() => {
         this.inflight = undefined;
       });
@@ -102,17 +155,25 @@ export class GatewayTokenSource {
       }
       const text = await res.text();
       if (!res.ok) {
-        throw new Error(`gateway token call ${this.cfg.token!.url} returned HTTP ${res.status}: ${snippet(text)}${hint(res.status, this.cfg)}`);
+        throw new GatewayTokenError(
+          `gateway token call ${this.cfg.token!.url} returned HTTP ${res.status}: ${snippet(text)}${hint(res.status, this.cfg)}`,
+          res.status,
+        );
       }
       const { token, expiresAt } = parseToken(text, now);
+      const done = this.now();
       this.token = token;
-      this.expiresAt = expiresAt;
-      this.replacement = replacement;
+      this.refreshAt = refreshAt(done, expiresAt);
+      this.replacedAt = replacement ? done : undefined;
       this.failErr = undefined;
+      this.fails = 0;
       return token;
     } catch (e) {
+      // The hold runs from the failure: a slow token API can take long to fail.
       this.failErr = e instanceof Error ? e : new Error(String(e));
-      this.failedAt = now;
+      this.fails++;
+      this.failedAt = this.now();
+      this.failWait = failBackoffMs(e instanceof GatewayTokenError ? e.status : 0, this.fails);
       throw this.failErr;
     }
   }
@@ -148,8 +209,8 @@ function snippet(s: string): string {
 /**
  * Reads {"access_token", "expires" | "expires_in"} as IBM API Connect returns it:
  * expires as an epoch in seconds or milliseconds (or a small number of seconds),
- * expires_in as seconds. A missing, too-short or more-than-a-day expiry is taken
- * as 55 minutes.
+ * expires_in as seconds. A short expiry is kept (the token is replaced half way
+ * through); a missing, past or more-than-a-day one is taken as 55 minutes.
  */
 export function parseToken(text: string, now: number): { token: string; expiresAt: number } {
   let raw: Record<string, unknown>;
@@ -171,6 +232,6 @@ export function parseToken(text: string, now: number): { token: string; expiresA
   } else if (ein > 0) {
     exp = now + ein * 1000;
   }
-  if (!(exp > now + REFRESH_SKEW_MS) || exp > now + 24 * 3600_000) exp = now + DEFAULT_TTL_MS;
+  if (!(exp > now) || exp > now + 24 * 3600_000) exp = now + DEFAULT_TTL_MS;
   return { token, expiresAt: exp };
 }

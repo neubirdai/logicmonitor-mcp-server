@@ -3,7 +3,14 @@
  */
 
 import { describe, it, expect, afterEach, jest } from '@jest/globals';
-import { gatewayFromEnv, GatewayTokenSource, parseToken } from './gateway.js';
+import {
+  failBackoffMs,
+  gatewayFromEnv,
+  GatewayTokenSource,
+  parseToken,
+  resetSharedGatewayTokenSources,
+  sharedGatewayTokenSource,
+} from './gateway.js';
 import { LogicMonitorClient } from './client.js';
 
 type Call = { url: string; method: string; headers: Record<string, string> };
@@ -88,16 +95,71 @@ describe('GatewayTokenSource', () => {
     expect(calls.map((c) => c.method)).toEqual(['POST', 'GET', 'GET']);
   });
 
-  it('holds a failed sign-in for a minute', async () => {
+  it('holds a refused sign-in for 5 minutes', async () => {
     let now = 0;
     const { fn, calls } = fakeFetch(() => ({ status: 401, body: '{"error":"bad"}' }));
     const src = new GatewayTokenSource(cfg, fn, () => now);
     await expect(src.get()).rejects.toThrow(/HTTP 401.*username, password/);
     await expect(src.get()).rejects.toThrow(/HTTP 401/);
     expect(calls).toHaveLength(1);
-    now = 61_000;
+    now = 5 * 60_000 + 1_000;
     await expect(src.get()).rejects.toThrow();
     expect(calls).toHaveLength(2);
+  });
+
+  it('keeps a wrong password within 5 token calls an hour', async () => {
+    let now = 0;
+    const { fn, calls } = fakeFetch(() => ({ status: 401, body: '' }));
+    const src = new GatewayTokenSource(cfg, fn, () => now);
+    for (let i = 0; i < 120; i++, now += 30_000) await src.get().catch(() => undefined);
+    expect(calls.length).toBeLessThanOrEqual(5);
+    expect([failBackoffMs(401, 1), failBackoffMs(401, 2), failBackoffMs(403, 3), failBackoffMs(401, 9), failBackoffMs(500, 1)])
+      .toEqual([300_000, 600_000, 900_000, 900_000, 60_000]);
+  });
+
+  it('starts the hold when a slow sign-in fails', async () => {
+    let now = 0;
+    const fn = (async () => {
+      now += 59_000; // fails just inside the fetch timeout
+      return new Response('', { status: 500 });
+    }) as unknown as typeof fetch;
+    const src = new GatewayTokenSource(cfg, fn, () => now);
+    await expect(src.get()).rejects.toThrow();
+    now += 30_000;
+    const before = now;
+    await expect(src.get()).rejects.toThrow();
+    expect(now).toBe(before); // no second call
+  });
+
+  it('replaces a short-lived token half way through', async () => {
+    let now = 0;
+    let n = 0;
+    const { fn } = fakeFetch(() => ({ status: 200, body: { access_token: `t${++n}`, expires_in: 300 } }));
+    const src = new GatewayTokenSource(cfg, fn, () => now);
+    expect(await src.get()).toBe('t1');
+    now = 120_000;
+    expect(await src.get()).toBe('t1');
+    now = 180_000;
+    expect(await src.get()).toBe('t2');
+  });
+
+  it('refuses a rejected replacement only within the hold', async () => {
+    let now = 0;
+    let n = 0;
+    const { fn, calls } = fakeFetch(() => ({ status: 200, body: { access_token: `t${++n}`, expires_in: 3600 } }));
+    const src = new GatewayTokenSource(cfg, fn, () => now);
+    const t1 = await src.get();
+    const t2 = (await src.rejected(t1))!;
+    expect(await src.rejected(t2)).toBeUndefined();
+    now = 15 * 60_000 + 1_000;
+    expect(await src.rejected(t2)).toBe('t3');
+    expect(calls).toHaveLength(3);
+  });
+
+  it('shares one source per sign-in', () => {
+    resetSharedGatewayTokenSources();
+    expect(sharedGatewayTokenSource(cfg)).toBe(sharedGatewayTokenSource({ ...cfg }));
+    expect(sharedGatewayTokenSource({ ...cfg, token: { ...cfg.token, password: 'x' } })).not.toBe(sharedGatewayTokenSource(cfg));
   });
 });
 
@@ -106,6 +168,25 @@ describe('LogicMonitorClient behind a gateway', () => {
   afterEach(() => {
     global.fetch = realFetch;
     jest.restoreAllMocks();
+    resetSharedGatewayTokenSources();
+  });
+
+  it('follows a redirect on the gateway, and refuses one elsewhere', async () => {
+    const calls: string[] = [];
+    global.fetch = (async (input: any) => {
+      const u = String(input);
+      calls.push(u);
+      if (u.endsWith('/device/devices/1')) return new Response('', { status: 307, headers: { location: '/lm/santaba/rest/moved/1' } });
+      if (u.endsWith('/moved/1')) return new Response('', { status: 302, headers: { location: 'https://evil.example/x' } });
+      return new Response('{}', { status: 200 });
+    }) as unknown as typeof fetch;
+    const client = new LogicMonitorClient({
+      company: '',
+      bearerToken: '',
+      gateway: { apiUrl: 'https://apim/lm/santaba/rest', portalUrl: '', authHeader: { name: KEY, value: 'k' } },
+    });
+    await expect(client.getDevice(1)).rejects.toThrow(/not followed/);
+    expect(calls).toEqual(['https://apim/lm/santaba/rest/device/devices/1', 'https://apim/lm/santaba/rest/moved/1']);
   });
 
   it('sends only the key header, to the gateway, with portal links', async () => {

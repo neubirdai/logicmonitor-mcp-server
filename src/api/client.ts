@@ -8,7 +8,7 @@
 import { rateLimiter } from '../utils/core/rate-limiter.js';
 import { formatLogicMonitorFilter } from '../utils/helpers/filters.js';
 import { LogicMonitorApiError } from '../utils/core/lm-error.js';
-import { GatewayConfig, GatewayTokenSource, gatewayFromEnv } from './gateway.js';
+import { GatewayConfig, GatewayTokenSource, gatewayFromEnv, sharedGatewayTokenSource } from './gateway.js';
 
 export interface LogicMonitorConfig {
   company: string;
@@ -57,7 +57,7 @@ export class LogicMonitorClient {
     this.portalUrl = this.gateway ? this.gateway.portalUrl : `https://${config.company}.logicmonitor.com`;
     this.bearerToken = config.bearerToken;
     if (this.gateway?.token) {
-      this.gatewayToken = new GatewayTokenSource(this.gateway);
+      this.gatewayToken = sharedGatewayTokenSource(this.gateway);
     }
     this.timeout = config.timeout || 30000; // Default 30 seconds
     this.logger = config.logger;
@@ -82,6 +82,27 @@ export class LogicMonitorClient {
   /**
    * Make an authenticated HTTP request to LogicMonitor API
    */
+  /**
+   * Follows a gateway's redirects (fetch with redirect: 'manual') only while they
+   * stay on the gateway's origin, so its key and token go nowhere else.
+   */
+  private async followGatewayRedirects(url: URL, response: Response, options: RequestInit): Promise<Response> {
+    const origin = new URL(this.baseUrl).origin;
+    for (let hops = 0; response.status >= 300 && response.status < 400; hops++) {
+      const location = response.headers.get('location');
+      if (!location) return response;
+      const next = new URL(location, url);
+      if (next.origin !== origin || hops >= 5) {
+        throw new Error(
+          `API gateway answered HTTP ${response.status} pointing to ${next.origin}${next.pathname}; not followed (the gateway sign-in is only sent to ${origin})`,
+        );
+      }
+      url = next;
+      response = await fetch(url.toString(), options);
+    }
+    return response;
+  }
+
   private async request<T>(
     method: string,
     path: string,
@@ -133,6 +154,10 @@ export class LogicMonitorClient {
       method,
       headers,
       signal: controller.signal,
+      // Behind a gateway, redirects are followed here, and only on the gateway's
+      // origin: fetch would carry the key header (and, in some versions, the
+      // token) to wherever a redirect points.
+      ...(this.gateway ? { redirect: 'manual' as const } : {}),
     };
 
     if (body) {
@@ -161,6 +186,7 @@ export class LogicMonitorClient {
 
     try {
       response = await fetch(url.toString(), options);
+      if (this.gateway) response = await this.followGatewayRedirects(url, response, options);
       if (response.status === 401 && gatewayBearer && retryOn401) {
         // The gateway refused its token (revoked or expired early): sign in again once,
         // unless that token was already a replacement (see GatewayTokenSource.rejected).
