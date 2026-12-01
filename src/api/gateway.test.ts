@@ -68,6 +68,10 @@ describe('parseToken', () => {
 });
 
 describe('GatewayTokenSource', () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
   const cfg = {
     apiUrl: 'https://apim/lm/santaba/rest',
     portalUrl: '',
@@ -132,6 +136,7 @@ describe('GatewayTokenSource', () => {
   });
 
   it('replaces a short-lived token half way through', async () => {
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
     let now = 0;
     let n = 0;
     const { fn } = fakeFetch(() => ({ status: 200, body: { access_token: `t${++n}`, expires_in: 300 } }));
@@ -151,9 +156,49 @@ describe('GatewayTokenSource', () => {
     const t1 = await src.get();
     const t2 = (await src.rejected(t1))!;
     expect(await src.rejected(t2)).toBeUndefined();
-    now = 15 * 60_000 + 1_000;
+    now = 15 * 60_000;
+    expect(await src.rejected(t2)).toBeUndefined();
+    now = 30 * 60_000 + 1_000;
     expect(await src.rejected(t2)).toBe('t3');
     expect(calls).toHaveLength(3);
+  });
+
+  it('retries soon after an outage, and waits on a rate-limited token API', () => {
+    expect([1, 2, 3, 4, 9].map((n) => failBackoffMs(0, n))).toEqual([60_000, 120_000, 240_000, 300_000, 300_000]);
+    expect(failBackoffMs(502, 9)).toBe(300_000);
+    expect([failBackoffMs(429, 1), failBackoffMs(429, 3), failBackoffMs(403, 2)]).toEqual([300_000, 900_000, 600_000]);
+  });
+
+  it('says a held failure is held and for how long', async () => {
+    let now = 0;
+    const { fn } = fakeFetch(() => ({ status: 401, body: '' }));
+    const src = new GatewayTokenSource(cfg, fn, () => now);
+    await expect(src.get()).rejects.toThrow(/HTTP 401/);
+    now = 60_000;
+    await expect(src.get()).rejects.toThrow(/HTTP 401.*not called again for 240s/);
+  });
+
+  it('backs off a GET refusal as a refused password, not a wrong method', async () => {
+    let now = 0;
+    const { fn, calls } = fakeFetch((c) => (c.method === 'POST' ? { status: 405, body: '' } : { status: 401, body: '' }));
+    const src = new GatewayTokenSource(cfg, fn, () => now);
+    await expect(src.get()).rejects.toThrow();
+    now = 2 * 60_000; // past a 1m hold, inside the 5m one
+    await expect(src.get()).rejects.toThrow(/not called again/);
+    expect(calls).toHaveLength(2);
+  });
+
+  it('flags a short-lived token once', async () => {
+    const spy = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    let n = 0;
+    let now = 0;
+    const { fn } = fakeFetch(() => ({ status: 200, body: { access_token: `t${++n}`, expires_in: 300 } }));
+    const src = new GatewayTokenSource(cfg, fn, () => now);
+    await src.get();
+    now = 200_000;
+    await src.get();
+    expect(spy.mock.calls.filter((c) => String(c[0]).includes('lasts'))).toHaveLength(1);
+    spy.mockRestore();
   });
 
   it('shares one source per sign-in', () => {
@@ -169,6 +214,26 @@ describe('LogicMonitorClient behind a gateway', () => {
     global.fetch = realFetch;
     jest.restoreAllMocks();
     resetSharedGatewayTokenSources();
+  });
+
+  it('continues a 303 on the gateway as a GET without a body', async () => {
+    const calls: { url: string; method: string; body: unknown; ct?: string }[] = [];
+    global.fetch = (async (input: any, init: any = {}) => {
+      const u = String(input);
+      calls.push({ url: u, method: init.method, body: init.body, ct: init.headers?.['Content-Type'] });
+      if (calls.length === 1) return new Response('moved', { status: 303, headers: { location: '/lm/santaba/rest/done' } });
+      return new Response('{}', { status: 200 });
+    }) as unknown as typeof fetch;
+    const client = new LogicMonitorClient({
+      company: '',
+      bearerToken: '',
+      gateway: { apiUrl: 'https://apim/lm/santaba/rest', portalUrl: '', authHeader: { name: KEY, value: 'k' } },
+    });
+    await (client as any).request('POST', '/x', { a: 1 });
+    expect(calls.map((c) => [c.url, c.method, c.body === undefined, c.ct])).toEqual([
+      ['https://apim/lm/santaba/rest/x', 'POST', false, 'application/json'],
+      ['https://apim/lm/santaba/rest/done', 'GET', true, undefined],
+    ]);
   });
 
   it('follows a redirect on the gateway, and refuses one elsewhere', async () => {

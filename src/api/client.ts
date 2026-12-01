@@ -92,10 +92,17 @@ export class LogicMonitorClient {
       const location = response.headers.get('location');
       if (!location) return response;
       const next = new URL(location, url);
+      await response.body?.cancel();
       if (next.origin !== origin || hops >= 5) {
         throw new Error(
           `API gateway answered HTTP ${response.status} pointing to ${next.origin}${next.pathname}; not followed (the gateway sign-in is only sent to ${origin})`,
         );
+      }
+      // As fetch does: 303, or 301/302 after a POST, continue as a GET without a body.
+      if (response.status === 303 || ((response.status === 301 || response.status === 302) && options.method === 'POST')) {
+        const headers = { ...(options.headers as Record<string, string>) };
+        delete headers['Content-Type'];
+        options = { ...options, method: 'GET', body: undefined, headers };
       }
       url = next;
       response = await fetch(url.toString(), options);

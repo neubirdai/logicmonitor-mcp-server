@@ -43,21 +43,30 @@ export function gatewayFromEnv(env: NodeJS.ProcessEnv = process.env): GatewayCon
 // one that lasts less than twice that.
 const REFRESH_SKEW_MS = 5 * 60_000;
 const DEFAULT_TTL_MS = 55 * 60_000;
-// A failed sign-in is held FAIL_BACKOFF_MS, or AUTH_FAIL_BACKOFF_MS when the
-// username, password or key is refused (401/403), doubling with each failure
-// in a row up to FAIL_BACKOFF_MAX_MS: a wrong password costs at most 5 token
-// calls in its first hour and 4 an hour after.
+// A failed sign-in is held, doubling with each failure in a row. A refused
+// username, password or key (401/403), or the token API's own rate limit
+// (429), starts at 5m and stops at 15m: a wrong password costs at most 5 token
+// calls in its first hour and 4 an hour after. Anything else (network,
+// timeout, 5xx) starts at 1m and stops at 5m, so a sign-in is retried soon
+// after an outage ends.
 const FAIL_BACKOFF_MS = 60_000;
+const FAIL_BACKOFF_MAX_MS = 5 * 60_000;
 const AUTH_FAIL_BACKOFF_MS = 5 * 60_000;
-const FAIL_BACKOFF_MAX_MS = 15 * 60_000;
-// A token fetched to replace a rejected one is not replaced again for this long.
-const REPLACEMENT_HOLD_MS = 15 * 60_000;
+const AUTH_FAIL_BACKOFF_MAX_MS = 15 * 60_000;
+// A token fetched to replace a rejected one is not replaced again for this
+// long: 30m keeps a key refused on some paths to about two extra calls an hour.
+const REPLACEMENT_HOLD_MS = 30 * 60_000;
+// A token lasting less than this costs more calls an hour (one per half
+// lifetime) than a 5-an-hour token API allows.
+const SHORT_TOKEN_WARN_MS = 12 * 60_000;
 
 /** How long the n-th failed sign-in in a row is held. */
 export function failBackoffMs(status: number, n: number): number {
-  let d = status === 401 || status === 403 ? AUTH_FAIL_BACKOFF_MS : FAIL_BACKOFF_MS;
-  for (let i = 1; i < n && d < FAIL_BACKOFF_MAX_MS; i++) d *= 2;
-  return Math.min(d, FAIL_BACKOFF_MAX_MS);
+  const auth = status === 401 || status === 403 || status === 429;
+  let d = auth ? AUTH_FAIL_BACKOFF_MS : FAIL_BACKOFF_MS;
+  const top = auth ? AUTH_FAIL_BACKOFF_MAX_MS : FAIL_BACKOFF_MAX_MS;
+  for (let i = 1; i < n && d < top; i++) d *= 2;
+  return Math.min(d, top);
 }
 
 /** When a token expiring at exp is replaced (at least 10s from now). */
@@ -105,6 +114,7 @@ export class GatewayTokenSource {
   private failErr?: Error;
   private failWait = 0;
   private fails = 0;
+  private shortWarned = false;
 
   constructor(
     private readonly cfg: GatewayConfig,
@@ -135,7 +145,13 @@ export class GatewayTokenSource {
 
   private fetch(replacement: boolean): Promise<string> {
     if (!this.inflight) {
-      if (this.failErr && this.now() - this.failedAt < this.failWait) return Promise.reject(this.failErr);
+      const now = this.now();
+      if (this.failErr && now - this.failedAt < this.failWait) {
+        const wait = Math.round((this.failedAt + this.failWait - now) / 1000);
+        return Promise.reject(
+          new Error(`${this.failErr.message} (the gateway token API is not called again for ${wait}s, to stay within its rate limit)`),
+        );
+      }
       this.inflight = this.fetchToken(replacement).finally(() => {
         this.inflight = undefined;
       });
@@ -147,8 +163,10 @@ export class GatewayTokenSource {
     const now = this.now();
     try {
       let res = await this.call(this.useGet ? 'GET' : 'POST');
-      // A GET-only token API answers POST with 405, or 404/400 by policy.
+      // A GET-only token API answers POST with 405, or 404/400 by policy. The
+      // GET's answer is the one that counts (a 401 there is a refused password).
       if (!this.useGet && [400, 404, 405].includes(res.status)) {
+        await res.body?.cancel();
         const get = await this.call('GET');
         if (get.ok) this.useGet = true;
         res = get;
@@ -162,6 +180,13 @@ export class GatewayTokenSource {
       }
       const { token, expiresAt } = parseToken(text, now);
       const done = this.now();
+      if (expiresAt - done < SHORT_TOKEN_WARN_MS && !this.shortWarned) {
+        this.shortWarned = true;
+        console.error(
+          `[LogicMonitor MCP] gateway token from ${this.cfg.token!.url} lasts ${Math.round((expiresAt - done) / 1000)}s; ` +
+            'refreshing at half that costs more token calls than a 5-an-hour token API allows',
+        );
+      }
       this.token = token;
       this.refreshAt = refreshAt(done, expiresAt);
       this.replacedAt = replacement ? done : undefined;
