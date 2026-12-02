@@ -45,7 +45,7 @@ import {
   startPeriodicCleanup,
   TokenData,
 } from '../utils/core/token-refresh.js';
-import { parseConfig, validateConfig } from '../utils/core/cli-config.js';
+import { lmConfigured, parseConfig, validateConfig } from '../utils/core/cli-config.js';
 import { configureOAuthStrategy, getRefreshTokenFunction, OAuthUser } from '../utils/core/oauth-strategy.js';
 import { getJWTValidator, isJWT } from '../utils/core/jwt-validator.js';
 import { ScopeManager } from '../utils/core/scope-manager.js';
@@ -82,7 +82,7 @@ if (TRANSPORT === 'stdio') {
   let lmClient: LogicMonitorClient | undefined = undefined;
   let lmHandlers: LogicMonitorHandlers | undefined = undefined;
 
-  if (LM_COMPANY && LM_BEARER_TOKEN) {
+  if (lmConfigured(LM_COMPANY, LM_BEARER_TOKEN)) {
     lmClient = new LogicMonitorClient({
       company: LM_COMPANY,
       bearerToken: LM_BEARER_TOKEN,
@@ -135,7 +135,7 @@ if (TRANSPORT === 'stdio') {
     }
 
     console.error(`LogicMonitor MCP Server v${SERVER_VERSION} running on stdio`);
-    if (LM_COMPANY && LM_BEARER_TOKEN) {
+    if (lmConfigured(LM_COMPANY, LM_BEARER_TOKEN)) {
       console.error(`LogicMonitor credentials configured for company: ${LM_COMPANY}`);
     }
     console.error(`Available tools: ${TOOLS.length}${ONLY_READONLY_TOOLS ? ' (read-only mode)' : ''}`);
@@ -669,7 +669,7 @@ if (TRANSPORT === 'stdio') {
   let lmClient: LogicMonitorClient | undefined = undefined;
   let lmHandlers: LogicMonitorHandlers | undefined = undefined;
 
-  if (LM_COMPANY && LM_BEARER_TOKEN) {
+  if (lmConfigured(LM_COMPANY, LM_BEARER_TOKEN)) {
     lmClient = new LogicMonitorClient({
       company: LM_COMPANY,
       bearerToken: LM_BEARER_TOKEN,

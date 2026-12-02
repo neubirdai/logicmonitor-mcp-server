@@ -8,11 +8,14 @@
 import { rateLimiter } from '../utils/core/rate-limiter.js';
 import { formatLogicMonitorFilter } from '../utils/helpers/filters.js';
 import { LogicMonitorApiError } from '../utils/core/lm-error.js';
+import { GatewayConfig, GatewayTokenSource, gatewayFromEnv, sharedGatewayTokenSource } from './gateway.js';
 
 export interface LogicMonitorConfig {
   company: string;
   bearerToken: string;
   timeout?: number; // Request timeout in milliseconds (default: 30000)
+  // API gateway in front of LogicMonitor (see gateway.ts); defaults to the LM_API_URL environment.
+  gateway?: GatewayConfig;
   logger?: (level: 'debug' | 'info' | 'warn' | 'error', message: string, data?: any, requestId?: string) => void;
 }
 
@@ -41,13 +44,21 @@ export interface LMListResponse<T> {
 
 export class LogicMonitorClient {
   private baseUrl: string;
+  private portalUrl: string;
   private bearerToken: string;
+  private gateway?: GatewayConfig;
+  private gatewayToken?: GatewayTokenSource;
   private timeout: number;
   private logger?: (level: 'debug' | 'info' | 'warn' | 'error', message: string, data?: any, requestId?: string) => void;
 
   constructor(config: LogicMonitorConfig) {
-    this.baseUrl = `https://${config.company}.logicmonitor.com/santaba/rest`;
+    this.gateway = config.gateway ?? gatewayFromEnv();
+    this.baseUrl = this.gateway?.apiUrl ?? `https://${config.company}.logicmonitor.com/santaba/rest`;
+    this.portalUrl = this.gateway ? this.gateway.portalUrl : `https://${config.company}.logicmonitor.com`;
     this.bearerToken = config.bearerToken;
+    if (this.gateway?.token) {
+      this.gatewayToken = sharedGatewayTokenSource(this.gateway);
+    }
     this.timeout = config.timeout || 30000; // Default 30 seconds
     this.logger = config.logger;
   }
@@ -71,11 +82,40 @@ export class LogicMonitorClient {
   /**
    * Make an authenticated HTTP request to LogicMonitor API
    */
+  /**
+   * Follows a gateway's redirects (fetch with redirect: 'manual') only while they
+   * stay on the gateway's origin, so its key and token go nowhere else.
+   */
+  private async followGatewayRedirects(url: URL, response: Response, options: RequestInit): Promise<Response> {
+    const origin = new URL(this.baseUrl).origin;
+    for (let hops = 0; response.status >= 300 && response.status < 400; hops++) {
+      const location = response.headers.get('location');
+      if (!location) return response;
+      const next = new URL(location, url);
+      await response.body?.cancel();
+      if (next.origin !== origin || hops >= 5) {
+        throw new Error(
+          `API gateway answered HTTP ${response.status} pointing to ${next.origin}${next.pathname}; not followed (the gateway sign-in is only sent to ${origin})`,
+        );
+      }
+      // As fetch does: 303, or 301/302 after a POST, continue as a GET without a body.
+      if (response.status === 303 || ((response.status === 301 || response.status === 302) && options.method === 'POST')) {
+        const headers = { ...(options.headers as Record<string, string>) };
+        delete headers['Content-Type'];
+        options = { ...options, method: 'GET', body: undefined, headers };
+      }
+      url = next;
+      response = await fetch(url.toString(), options);
+    }
+    return response;
+  }
+
   private async request<T>(
     method: string,
     path: string,
     body?: unknown,
     params?: Record<string, string | number | boolean>,
+    retryOn401 = true,
   ): Promise<T> {
     const url = new URL(`${this.baseUrl}${path}`);
 
@@ -90,10 +130,23 @@ export class LogicMonitorClient {
     }
 
     const headers: Record<string, string> = {
-      'Authorization': `Bearer ${this.bearerToken}`,
       'Accept': 'application/json',
       'X-Version': '3',
     };
+    // Behind a gateway the LogicMonitor bearer token is never sent: the gateway's
+    // key header (and its token, with a token sign-in) take its place.
+    let gatewayBearer = '';
+    if (this.gateway) {
+      if (this.gateway.authHeader) {
+        headers[this.gateway.authHeader.name] = this.gateway.authHeader.value;
+      }
+      if (this.gatewayToken) {
+        gatewayBearer = await this.gatewayToken.get();
+        headers['Authorization'] = `Bearer ${gatewayBearer}`;
+      }
+    } else {
+      headers['Authorization'] = `Bearer ${this.bearerToken}`;
+    }
 
     // Only add Content-Type header if there's a body
     if (body) {
@@ -108,6 +161,10 @@ export class LogicMonitorClient {
       method,
       headers,
       signal: controller.signal,
+      // Behind a gateway, redirects are followed here, and only on the gateway's
+      // origin: fetch would carry the key header (and, in some versions, the
+      // token) to wherever a redirect points.
+      ...(this.gateway ? { redirect: 'manual' as const } : {}),
     };
 
     if (body) {
@@ -136,6 +193,15 @@ export class LogicMonitorClient {
 
     try {
       response = await fetch(url.toString(), options);
+      if (this.gateway) response = await this.followGatewayRedirects(url, response, options);
+      if (response.status === 401 && gatewayBearer && retryOn401) {
+        // The gateway refused its token (revoked or expired early): sign in again once,
+        // unless that token was already a replacement (see GatewayTokenSource.rejected).
+        const fresh = await this.gatewayToken!.rejected(gatewayBearer).catch(() => undefined);
+        if (fresh && fresh !== gatewayBearer) {
+          return await this.request<T>(method, path, body, params, false);
+        }
+      }
       data = await response.json();
 
       const duration = Date.now() - startTime;
@@ -641,7 +707,7 @@ export class LogicMonitorClient {
     const pathSegments = groupSegments ? `${groupSegments},${dashboardSegment}` : dashboardSegment;
 
     // Construct the full URL
-    const baseUrl = this.baseUrl.replace('/santaba/rest', '');
+    const baseUrl = this.portalUrl;
     const url = `${baseUrl}/santaba/uiv4/dashboards/${pathSegments}`;
 
     return {
@@ -704,7 +770,7 @@ export class LogicMonitorClient {
     const encodedPath = encodeURIComponent(pathSegments);
 
     // Construct the full URL
-    const baseUrl = this.baseUrl.replace('/santaba/rest', '');
+    const baseUrl = this.portalUrl;
     const url = `${baseUrl}/santaba/uiv4/resources/treeNodes?resourcePath=${encodedPath}`;
 
     return {
@@ -734,7 +800,7 @@ export class LogicMonitorClient {
     }
 
     // Construct the full URL (simple, no hierarchy needed)
-    const baseUrl = this.baseUrl.replace('/santaba/rest', '');
+    const baseUrl = this.portalUrl;
     const url = `${baseUrl}/santaba/uiv4/alerts/${alertId}`;
 
     return {
@@ -785,7 +851,7 @@ export class LogicMonitorClient {
     const pathSegments = groupSegments ? `${groupSegments},${websiteSegment}` : websiteSegment;
 
     // Construct the full URL (uses hash # instead of query parameter)
-    const baseUrl = this.baseUrl.replace('/santaba/rest', '');
+    const baseUrl = this.portalUrl;
     const url = `${baseUrl}/santaba/uiv4/websites/treeNodes#${pathSegments}`;
 
     return {
