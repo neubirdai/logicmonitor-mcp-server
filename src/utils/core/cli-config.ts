@@ -21,6 +21,9 @@ export interface ServerConfig {
   logFormat: 'json' | 'human';
   logLevel: 'debug' | 'info' | 'warn' | 'error';
 
+  // Turns off the per-IP HTTP request limits (SSE and streamable-http).
+  disableRateLimit: boolean;
+
   // Tool configuration
   enabledTools?: string[];
   readOnly: boolean;
@@ -117,6 +120,11 @@ export function parseConfig(): ServerConfig {
     'info'
   ) as 'debug' | 'info' | 'warn' | 'error';
 
+  // The HTTP request limits are keyed by client IP. They suit a server exposed
+  // to many clients; a deployment whose one trusted client sends every request
+  // from a single address spends the whole allowance itself.
+  const disableRateLimit = process.env.MCP_DISABLE_RATE_LIMIT === 'true' || hasFlag('', '--disable-rate-limit');
+
   // Tool configuration (env takes precedence)
   const enabledToolsStr = process.env.MCP_ENABLED_TOOLS || getFlag('', '--enabled-tools');
   const enabledTools = enabledToolsStr ? enabledToolsStr.split(',').map(t => t.trim()) : undefined;
@@ -143,6 +151,7 @@ export function parseConfig(): ServerConfig {
     debug,
     logFormat,
     logLevel,
+    disableRateLimit,
     enabledTools,
     readOnly,
     disableSearch,
@@ -250,6 +259,7 @@ export function displayConfig(config: ServerConfig): void {
       address: config.address,
       debug: config.debug,
       logLevel: config.logLevel,
+      rateLimit: !config.disableRateLimit,
       readOnly: config.readOnly,
       disableSearch: config.disableSearch,
       enabledTools: config.enabledTools?.length || 'all',
@@ -270,6 +280,9 @@ export function displayConfig(config: ServerConfig): void {
     console.log(`${emoji ? '🔒 ' : ''}Mode: ${config.readOnly ? 'read-only' : 'read-write'}`);
     if (config.disableSearch) {
       console.log(`${emoji ? '🚫 ' : ''}Search: disabled`);
+    }
+    if (config.disableRateLimit && config.transport !== 'stdio') {
+      console.log(`${emoji ? '🚫 ' : ''}Rate limiting: disabled`);
     }
     if (config.enabledTools) {
       console.log(`${emoji ? '🛠️  ' : ''}Enabled Tools: ${config.enabledTools.join(', ')}`);
@@ -321,6 +334,11 @@ DEBUG AND LOGGING:
   --log-level <level>        Log level: debug, info, warn, error
                              Default: info
                              Env: MCP_LOG_LEVEL
+
+  --disable-rate-limit       Turn off the per-IP HTTP request limits
+                             (500 requests and 100 MCP requests per 15 minutes).
+                             Only for a server reachable by trusted clients alone.
+                             Env: MCP_DISABLE_RATE_LIMIT=true
 
 TOOL CONFIGURATION:
   --enabled-tools <list>     Comma-separated list of enabled tools
