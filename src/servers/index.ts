@@ -457,8 +457,21 @@ if (TRANSPORT === 'stdio') {
   // Cookie parser middleware (required for CSRF protection)
   app.use(cookieParser());
 
+  // The request limits below count per client IP. MCP_DISABLE_RATE_LIMIT turns
+  // them into pass-throughs for a server only trusted clients can reach: one
+  // client that opens an MCP session per tool call sends four requests a call
+  // from one address, and spends the 100 the MCP endpoint allows in 25 calls.
+  // The login limit stays: it guards a credential, not capacity.
+  const requestLimit = (options: Parameters<typeof rateLimit>[0]) =>
+    appConfig.disableRateLimit
+      ? (_req: Request, _res: Response, next: NextFunction) => next()
+      : rateLimit(options);
+  if (appConfig.disableRateLimit) {
+    log('warn', 'HTTP rate limiting is disabled (MCP_DISABLE_RATE_LIMIT)');
+  }
+
   // Global rate limiter for all endpoints
-  const globalLimiter = rateLimit({
+  const globalLimiter = requestLimit({
     windowMs: 15 * 60 * 1000, // 15 minutes
     max: 500, // Generous limit for general use
     standardHeaders: true,
@@ -470,7 +483,7 @@ if (TRANSPORT === 'stdio') {
   app.use(globalLimiter);
 
   // Rate limiting for authentication endpoints
-  const authLimiter = rateLimit({
+  const authLimiter = requestLimit({
     windowMs: 15 * 60 * 1000, // 15 minutes
     max: 100, // Limit each IP to 100 requests per windowMs
     standardHeaders: true,
@@ -488,7 +501,7 @@ if (TRANSPORT === 'stdio') {
   });
 
   // Rate limiting for health check endpoints
-  const healthLimiter = rateLimit({
+  const healthLimiter = requestLimit({
     windowMs: 1 * 60 * 1000, // 1 minute
     max: 60, // Allow health checks every second
     standardHeaders: true,

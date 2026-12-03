@@ -43,6 +43,7 @@ describe('CLI Configuration Parser', () => {
     delete process.env.MCP_ENABLED_TOOLS;
     delete process.env.MCP_READ_ONLY;
     delete process.env.MCP_DISABLE_SEARCH;
+    delete process.env.MCP_DISABLE_RATE_LIMIT;
     delete process.env.MCP_BEARER_TOKEN;
     delete process.env.TLS_CERT_FILE;
     delete process.env.TLS_KEY_FILE;
@@ -183,6 +184,19 @@ describe('CLI Configuration Parser', () => {
         expect(config.readOnly).toBe(false);
       });
 
+      it('should keep rate limiting on by default', () => {
+        const config = parseConfig();
+
+        expect(config.disableRateLimit).toBe(false);
+      });
+
+      it('should parse disable-rate-limit flag from env', () => {
+        process.env.MCP_DISABLE_RATE_LIMIT = 'true';
+        const config = parseConfig();
+
+        expect(config.disableRateLimit).toBe(true);
+      });
+
       it('should parse disable-search flag from env', () => {
         process.env.MCP_DISABLE_SEARCH = 'true';
         const config = parseConfig();
@@ -220,6 +234,13 @@ describe('CLI Configuration Parser', () => {
         const config = parseConfig();
         
         expect(config.transport).toBe('sse');
+      });
+
+      it('should parse disable-rate-limit from CLI', () => {
+        process.argv = ['node', 'script.js', '--disable-rate-limit'];
+        const config = parseConfig();
+
+        expect(config.disableRateLimit).toBe(true);
       });
 
       it('should parse address from CLI', () => {
@@ -552,6 +573,7 @@ describe('CLI Configuration Parser', () => {
         debug: false,
         logFormat: 'human',
         logLevel: 'info',
+        disableRateLimit: false,
         readOnly: true,
         disableSearch: false,
         lmCompany: 'testcompany',
@@ -641,6 +663,7 @@ describe('CLI Configuration Parser', () => {
         debug: false,
         logFormat: 'human',
         logLevel: 'info',
+        disableRateLimit: false,
         readOnly: true,
         disableSearch: false,
         lmCompany: 'testcompany',

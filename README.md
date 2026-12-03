@@ -239,6 +239,7 @@ npm start -- --lm-company mycompany --lm-bearer-token "your-token"
 | `--debug` | `MCP_DEBUG=true` | `false` | Enable debug mode with detailed logging |
 | `--log-format <format>` | `MCP_LOG_FORMAT` | `human` | Log format: `json` or `human` |
 | `--log-level <level>` | `MCP_LOG_LEVEL` | `info` | Log level: `debug`, `info`, `warn`, or `error` |
+| `--disable-rate-limit` | `MCP_DISABLE_RATE_LIMIT` | `false` | Turn off the per-IP HTTP request limits (500 requests, and 100 MCP requests, per 15 minutes). Only for a server reachable by trusted clients alone; the login limit stays on |
 
 ### Tool Configuration
 
