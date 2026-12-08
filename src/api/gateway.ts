@@ -9,7 +9,11 @@
  * - token sign-in (LM_GATEWAY_TOKEN_URL, LM_GATEWAY_USERNAME, LM_GATEWAY_PASSWORD),
  *   the IBM API Connect pattern: the token URL is called with Basic auth and the
  *   key header, and every request carries Authorization: Bearer <token> plus the
- *   key header. A 401 drops the token and the request is retried once.
+ *   key header. A 401 drops the token and the request is retried once;
+ * - with LM_GATEWAY_SCOPE too, the token URL is an OAuth 2.0 one (Microsoft Entra
+ *   ID): a client-credentials form POST, the username and password being the
+ *   client id and secret. The key header is not sent on that call: it goes to the
+ *   identity provider, not the gateway.
  *
  * LM_API_URL is the REST base (".../santaba/rest") and LM_PORTAL_URL the portal
  * used for links in results.
@@ -19,7 +23,7 @@ export interface GatewayConfig {
   apiUrl: string;
   portalUrl: string;
   authHeader?: { name: string; value: string };
-  token?: { url: string; username: string; password: string };
+  token?: { url: string; username: string; password: string; scope?: string };
 }
 
 /** Reads the gateway settings; undefined when LM_API_URL is not set. */
@@ -35,6 +39,8 @@ export function gatewayFromEnv(env: NodeJS.ProcessEnv = process.env): GatewayCon
   const url = (env.LM_GATEWAY_TOKEN_URL || '').trim();
   if (url) {
     cfg.token = { url, username: env.LM_GATEWAY_USERNAME || '', password: env.LM_GATEWAY_PASSWORD || '' };
+    const scope = (env.LM_GATEWAY_SCOPE || '').trim();
+    if (scope) cfg.token.scope = scope;
   }
   return cfg;
 }
@@ -165,7 +171,8 @@ export class GatewayTokenSource {
       let res = await this.call(this.useGet ? 'GET' : 'POST');
       // A GET-only token API answers POST with 405, or 404/400 by policy. The
       // GET's answer is the one that counts (a 401 there is a refused password).
-      if (!this.useGet && [400, 404, 405].includes(res.status)) {
+      // An OAuth token endpoint (scope) only takes POST; its 400 is the answer.
+      if (!this.useGet && !this.cfg.token!.scope && [400, 404, 405].includes(res.status)) {
         await res.body?.cancel();
         const get = await this.call('GET');
         if (get.ok) this.useGet = true;
@@ -205,6 +212,20 @@ export class GatewayTokenSource {
 
   private call(method: 'GET' | 'POST'): Promise<Response> {
     const t = this.cfg.token!;
+    if (t.scope) {
+      return this.fetchFn(t.url, {
+        method: 'POST',
+        headers: { Accept: 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'client_credentials',
+          client_id: t.username,
+          client_secret: t.password,
+          scope: t.scope,
+        }).toString(),
+        // A redirect would carry the secret elsewhere.
+        redirect: 'error',
+      });
+    }
     const headers: Record<string, string> = {
       Authorization: 'Basic ' + Buffer.from(`${t.username}:${t.password}`).toString('base64'),
       Accept: 'application/json',
@@ -216,6 +237,10 @@ export class GatewayTokenSource {
 }
 
 function hint(status: number, cfg: GatewayConfig): string {
+  if (cfg.token?.scope) {
+    if (status === 400) return ' (check the tenant ID, client ID and scope)';
+    return status === 401 ? ' (check the client ID and client secret)' : '';
+  }
   if (status === 401) {
     return cfg.authHeader
       ? ` (check the gateway username, password and the ${cfg.authHeader.name} key)`
