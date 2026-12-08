@@ -42,6 +42,20 @@ export interface LMListResponse<T> {
   isMin?: boolean;
 }
 
+// SERVICE_DEVICE_FILTER selects LM Service Insight services among resources.
+const SERVICE_DEVICE_FILTER = 'deviceType:6';
+
+// toEpochSeconds turns an epoch-milliseconds value into the epoch seconds
+// LogicMonitor's data endpoints read. Seconds stay as they are: no epoch-seconds
+// value before the year 5000 reaches 1e11, and no milliseconds value after 1973
+// falls below it.
+export function toEpochSeconds(value: number | undefined): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return value;
+  }
+  return Math.abs(value) >= 1e11 ? Math.floor(value / 1000) : value;
+}
+
 export class LogicMonitorClient {
   private baseUrl: string;
   private portalUrl: string;
@@ -624,11 +638,16 @@ export class LogicMonitorClient {
       format?: string;
     },
   ) {
+    const cleaned = params ? { ...params } : undefined;
+    if (cleaned) {
+      cleaned.start = toEpochSeconds(cleaned.start);
+      cleaned.end = toEpochSeconds(cleaned.end);
+    }
     return this.request<LMResponse<any>>(
       'GET',
       `/device/devices/${deviceId}/devicedatasources/${deviceDataSourceId}/instances/${instanceId}/data`,
       undefined,
-      params,
+      cleaned,
     );
   }
 
@@ -1379,14 +1398,21 @@ export class LogicMonitorClient {
     const { autoPaginate = false, ...otherParams } = params || {};
     const cleanedParams = this.cleanParams(otherParams);
 
+    // LogicMonitor has no /service/services read endpoint (it answers 415).
+    // A Service Insight service is a resource of deviceType 6, read through
+    // /device/devices like any other resource.
+    cleanedParams.filter = cleanedParams.filter
+      ? `${SERVICE_DEVICE_FILTER},${cleanedParams.filter}`
+      : SERVICE_DEVICE_FILTER;
+
     if (autoPaginate) {
-      return this.paginateAll<any>('/service/services', cleanedParams);
+      return this.paginateAll<any>('/device/devices', cleanedParams);
     }
-    return this.request<LMListResponse<any>>('GET', '/service/services', undefined, cleanedParams);
+    return this.request<LMListResponse<any>>('GET', '/device/devices', undefined, cleanedParams);
   }
 
   async getService(serviceId: number, params?: { fields?: string }) {
-    return this.request<LMResponse<any>>('GET', `/service/services/${serviceId}`, undefined, params);
+    return this.request<LMResponse<any>>('GET', `/device/devices/${serviceId}`, undefined, params);
   }
 
   async createService(service: any) {
