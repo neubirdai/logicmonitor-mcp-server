@@ -9,6 +9,7 @@ import { batchProcessor, smartBatchProcessor as _smartBatchProcessor } from '../
 import { autoFormatFilter, SEARCH_FIELDS } from '../utils/helpers/filters.js';
 import { LogicMonitorApiError } from '../utils/core/lm-error.js';
 import { MCPError, ErrorCodes, ErrorSuggestions, createMCPError } from '../utils/core/error-handler.js';
+import { getLogicMonitorTools } from './tools.js';
 
 // Default field sets for curated responses (when no fields parameter specified)
 const DEFAULT_DEVICE_FIELDS = [
@@ -118,6 +119,40 @@ function filterFields<T extends Record<string, any>>(obj: T, fields: string[]): 
 // Type for progress notification callback
 type ProgressCallback = (progress: number, total: number) => Promise<void>;
 
+// requiredArguments maps each tool to the arguments its schema requires.
+const requiredArguments = new Map<string, string[]>(
+  getLogicMonitorTools().map((tool) => [tool.name, (tool.inputSchema?.required as string[] | undefined) ?? []]),
+);
+
+/**
+ * checkRequiredArguments refuses a call that leaves out an argument the tool's
+ * schema requires. Without it the missing value reaches the URL as the text
+ * "undefined" (/device/devices/undefined/devicedatasources) and LogicMonitor
+ * answers a bare 404 that does not say which argument was missing.
+ */
+export function checkRequiredArguments(name: string, args: any): void {
+  const required = requiredArguments.get(name) ?? [];
+  const missing = required.filter((key) => {
+    const value = args?.[key];
+    return value === undefined || value === null || value === '';
+  });
+  if (missing.length === 0) {
+    return;
+  }
+  const idHints: Record<string, string> = {
+    deviceId: 'deviceId comes from list_resources or search_resources',
+    deviceDataSourceId: 'deviceDataSourceId comes from list_resource_datasources (with the deviceId)',
+    instanceId: 'instanceId comes from list_resource_instances (with the deviceId and deviceDataSourceId)',
+  };
+  const hints = missing.map((key) => idHints[key]).filter((hint): hint is string => Boolean(hint));
+  throw new MCPError(
+    `${name} requires ${missing.join(', ')}; the call did not pass ${missing.length === 1 ? 'it' : 'them'}.`,
+    ErrorCodes.MISSING_REQUIRED_FIELD,
+    { tool: name, missing },
+    hints.length > 0 ? hints : [`Pass ${missing.join(', ')} and call ${name} again`],
+  );
+}
+
 export class LogicMonitorHandlers {
   constructor(private client: LogicMonitorClient) {}
 
@@ -127,6 +162,7 @@ export class LogicMonitorHandlers {
     progressCallback?: ProgressCallback,
   ): Promise<any> {
     try {
+      checkRequiredArguments(name, args);
       switch (name) {
         // Resource Management
         case 'list_resources': {
