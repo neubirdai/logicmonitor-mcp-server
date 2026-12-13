@@ -9,7 +9,11 @@
  * - token sign-in (LM_GATEWAY_TOKEN_URL, LM_GATEWAY_USERNAME, LM_GATEWAY_PASSWORD),
  *   the IBM API Connect pattern: the token URL is called with Basic auth and the
  *   key header, and every request carries Authorization: Bearer <token> plus the
- *   key header. A 401 drops the token and the request is retried once.
+ *   key header. A 401 drops the token and the request is retried once;
+ * - with LM_GATEWAY_SCOPE too, the token URL is an OAuth 2.0 one (Microsoft Entra
+ *   ID): a client-credentials form POST, the username and password being the
+ *   client id and secret. The key header is not sent on that call: it goes to the
+ *   identity provider, not the gateway.
  *
  * LM_API_URL is the REST base (".../santaba/rest") and LM_PORTAL_URL the portal
  * used for links in results.
@@ -19,7 +23,7 @@ export interface GatewayConfig {
   apiUrl: string;
   portalUrl: string;
   authHeader?: { name: string; value: string };
-  token?: { url: string; username: string; password: string };
+  token?: { url: string; username: string; password: string; scope?: string };
 }
 
 /** Reads the gateway settings; undefined when LM_API_URL is not set. */
@@ -35,6 +39,8 @@ export function gatewayFromEnv(env: NodeJS.ProcessEnv = process.env): GatewayCon
   const url = (env.LM_GATEWAY_TOKEN_URL || '').trim();
   if (url) {
     cfg.token = { url, username: env.LM_GATEWAY_USERNAME || '', password: env.LM_GATEWAY_PASSWORD || '' };
+    const scope = (env.LM_GATEWAY_SCOPE || '').trim();
+    if (scope) cfg.token.scope = scope;
   }
   return cfg;
 }
@@ -165,7 +171,8 @@ export class GatewayTokenSource {
       let res = await this.call(this.useGet ? 'GET' : 'POST');
       // A GET-only token API answers POST with 405, or 404/400 by policy. The
       // GET's answer is the one that counts (a 401 there is a refused password).
-      if (!this.useGet && [400, 404, 405].includes(res.status)) {
+      // An OAuth token endpoint (scope) only takes POST; its 400 is the answer.
+      if (!this.useGet && !this.cfg.token!.scope && [400, 404, 405].includes(res.status)) {
         await res.body?.cancel();
         const get = await this.call('GET');
         if (get.ok) this.useGet = true;
@@ -203,19 +210,88 @@ export class GatewayTokenSource {
     }
   }
 
-  private call(method: 'GET' | 'POST'): Promise<Response> {
+  private async call(method: 'GET' | 'POST'): Promise<Response> {
     const t = this.cfg.token!;
+    if (t.scope) {
+      return this.fetchFn(t.url, {
+        method: 'POST',
+        headers: { Accept: 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'client_credentials',
+          client_id: t.username,
+          client_secret: t.password,
+          scope: t.scope,
+        }).toString(),
+        // A redirect would carry the secret elsewhere.
+        redirect: 'error',
+      });
+    }
     const headers: Record<string, string> = {
       Authorization: 'Basic ' + Buffer.from(`${t.username}:${t.password}`).toString('base64'),
       Accept: 'application/json',
     };
     if (this.cfg.authHeader) headers[this.cfg.authHeader.name] = this.cfg.authHeader.value;
     if (method === 'POST') headers['Content-Type'] = 'application/json';
-    return this.fetchFn(t.url, { method, headers, body: method === 'POST' ? '{}' : undefined });
+    // fetch drops only Authorization on a cross-origin redirect, not the key header, so
+    // redirects are followed here, and only on the token URL's own origin.
+    const init: RequestInit = { method, headers, body: method === 'POST' ? '{}' : undefined, redirect: 'manual' };
+    const url = new URL(t.url);
+    const res = await this.fetchFn(url.toString(), init);
+    return followSameOriginRedirects(this.fetchFn, url, res, init, url.origin, `gateway token call ${t.url}`);
   }
 }
 
+/** The most redirects followed for one request. */
+const MAX_REDIRECTS = 5;
+
+/**
+ * Follows the redirects of a request sent with redirect: 'manual', only while they stay
+ * on origin, so the gateway key and credentials go nowhere else. As fetch does, a 303,
+ * or a 301/302 after a POST, continues as a GET without a body. A 3xx without a
+ * Location is returned as it is. what names the request in errors.
+ */
+export async function followSameOriginRedirects(
+  fetchFn: typeof fetch,
+  url: URL,
+  response: Response,
+  init: RequestInit,
+  origin: string,
+  what: string,
+): Promise<Response> {
+  for (let hops = 0; response.status >= 300 && response.status < 400; hops++) {
+    const location = response.headers.get('location');
+    if (!location) return response;
+    await response.body?.cancel();
+    let next: URL;
+    try {
+      next = new URL(location, url);
+    } catch {
+      throw new Error(`${what} answered HTTP ${response.status} with an invalid Location; not followed`);
+    }
+    if (next.origin !== origin) {
+      throw new Error(
+        `${what} answered HTTP ${response.status} pointing to ${next.origin}${next.pathname}; not followed (the gateway sign-in is only sent to ${origin})`,
+      );
+    }
+    if (hops >= MAX_REDIRECTS) {
+      throw new Error(`${what} was redirected more than ${MAX_REDIRECTS} times; not followed`);
+    }
+    if (response.status === 303 || ((response.status === 301 || response.status === 302) && init.method === 'POST')) {
+      const headers = { ...(init.headers as Record<string, string>) };
+      delete headers['Content-Type'];
+      init = { ...init, method: 'GET', body: undefined, headers };
+    }
+    url = next;
+    response = await fetchFn(url.toString(), init);
+  }
+  return response;
+}
+
 function hint(status: number, cfg: GatewayConfig): string {
+  if (cfg.token?.scope) {
+    if (status === 400) return ' (check the tenant ID, client ID and scope)';
+    return status === 401 ? ' (check the client ID and client secret)' : '';
+  }
   if (status === 401) {
     return cfg.authHeader
       ? ` (check the gateway username, password and the ${cfg.authHeader.name} key)`

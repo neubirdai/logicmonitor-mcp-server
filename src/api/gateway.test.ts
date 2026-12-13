@@ -52,6 +52,122 @@ describe('gatewayFromEnv', () => {
   });
 });
 
+describe('API Connect token call', () => {
+  const cfg = gatewayFromEnv({
+    LM_API_URL: 'https://apim/lm/santaba/rest',
+    LM_AUTH_HEADER: `${KEY}: k`,
+    LM_GATEWAY_TOKEN_URL: 'https://apim/token',
+    LM_GATEWAY_USERNAME: 'u',
+    LM_GATEWAY_PASSWORD: 'p',
+  })!;
+  type Seen = { url: string; method: string; body: unknown; headers: Record<string, string>; redirect: unknown };
+  const TOKEN = '{"access_token":"t","expires_in":3600}';
+
+  function source(route: (url: string, method: string) => Response) {
+    const seen: Seen[] = [];
+    const fn = (async (input: any, init: any = {}) => {
+      const url = String(input);
+      seen.push({ url, method: init.method, body: init.body, headers: { ...(init.headers || {}) }, redirect: init.redirect });
+      return route(url, init.method);
+    }) as unknown as typeof fetch;
+    return { src: new GatewayTokenSource(cfg, fn), seen };
+  }
+  const to = (status: number, location?: string) =>
+    new Response(null, { status, headers: location === undefined ? {} : { location } });
+
+  it('sends Basic auth and the key header, following redirects by hand', async () => {
+    const { src, seen } = source(() => new Response(TOKEN));
+    expect(await src.get()).toBe('t');
+    expect(seen).toHaveLength(1);
+    expect(seen[0].headers.Authorization).toBe(basicUP);
+    expect(seen[0].headers[KEY]).toBe('k');
+    expect(seen[0].redirect).toBe('manual');
+  });
+
+  it('follows a 301 on the same origin, continuing a POST as a GET without a body', async () => {
+    const { src, seen } = source((url) => (url === 'https://apim/token' ? to(301, '/token/') : new Response(TOKEN)));
+    expect(await src.get()).toBe('t');
+    expect(seen.map((c) => [c.url, c.method, c.body, c.headers['Content-Type']])).toEqual([
+      ['https://apim/token', 'POST', '{}', 'application/json'],
+      ['https://apim/token/', 'GET', undefined, undefined],
+    ]);
+    expect(seen[1].headers.Authorization).toBe(basicUP);
+    expect(seen[1].headers[KEY]).toBe('k');
+  });
+
+  it('continues a 303 as a GET, and keeps the POST and its body on a 307', async () => {
+    for (const [status, method, body] of [[303, 'GET', undefined], [307, 'POST', '{}']] as const) {
+      const { src, seen } = source((url) => (url === 'https://apim/token' ? to(status, 'https://apim/v2/token') : new Response(TOKEN)));
+      expect(await src.get()).toBe('t');
+      expect([seen[1].url, seen[1].method, seen[1].body]).toEqual(['https://apim/v2/token', method, body]);
+    }
+  });
+
+  it('refuses a redirect to another origin without calling it', async () => {
+    for (const location of ['https://evil.example/token', 'http://apim/token', 'https://apim:8443/token']) {
+      const { src, seen } = source(() => to(302, location));
+      await expect(src.get()).rejects.toThrow(/gateway token call https:\/\/apim\/token answered HTTP 302 pointing to .*; not followed/);
+      expect(seen).toHaveLength(1);
+    }
+  });
+
+  it('stops after 5 redirects on the same origin', async () => {
+    const { src, seen } = source(() => to(302, '/token'));
+    await expect(src.get()).rejects.toThrow(/redirected more than 5 times; not followed/);
+    expect(seen).toHaveLength(6);
+  });
+
+  it('reports a 3xx without a Location as the token call failing with that status', async () => {
+    const { src, seen } = source(() => to(302));
+    await expect(src.get()).rejects.toThrow(/returned HTTP 302/);
+    expect(seen).toHaveLength(1);
+  });
+
+  it('refuses a redirect with an invalid Location', async () => {
+    const { src, seen } = source(() => to(302, 'http://['));
+    await expect(src.get()).rejects.toThrow(/answered HTTP 302 with an invalid Location; not followed/);
+    expect(seen).toHaveLength(1);
+  });
+});
+
+describe('Entra ID (LM_GATEWAY_SCOPE)', () => {
+  const cfg = gatewayFromEnv({
+    LM_API_URL: 'https://apim/lm/santaba/rest',
+    LM_AUTH_HEADER: `${KEY}: k`,
+    LM_GATEWAY_TOKEN_URL: 'https://login.example.com/t/oauth2/v2.0/token',
+    LM_GATEWAY_USERNAME: 'app',
+    LM_GATEWAY_PASSWORD: 's~e+c&r=t',
+    LM_GATEWAY_SCOPE: 'api://x/.default',
+  })!;
+
+  it('posts the client-credentials form, without Basic auth or the gateway key', async () => {
+    const inits: any[] = [];
+    const fn = (async (_url: any, init: any) => {
+      inits.push(init);
+      return new Response('{"access_token":"jwt","expires_in":3599}');
+    }) as unknown as typeof fetch;
+    const src = new GatewayTokenSource(cfg, fn);
+    expect(await src.get()).toBe('jwt');
+    expect(await src.get()).toBe('jwt');
+    expect(inits).toHaveLength(1);
+    expect(inits[0].method).toBe('POST');
+    expect(inits[0].redirect).toBe('error');
+    expect(inits[0].headers).toEqual({ Accept: 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' });
+    expect(Object.fromEntries(new URLSearchParams(inits[0].body))).toEqual({
+      grant_type: 'client_credentials',
+      client_id: 'app',
+      client_secret: 's~e+c&r=t',
+      scope: 'api://x/.default',
+    });
+  });
+
+  it('does not retry a 400 with GET', async () => {
+    const { fn, calls } = fakeFetch(() => ({ status: 400, body: { error: 'invalid_scope' } }));
+    await expect(new GatewayTokenSource(cfg, fn).get()).rejects.toThrow(/HTTP 400.*invalid_scope.*scope\)/);
+    expect(calls).toHaveLength(1);
+  });
+});
+
 describe('parseToken', () => {
   const now = 1_800_000_000_000;
   it('reads expires as epoch seconds, ms or seconds, and expires_in', () => {
