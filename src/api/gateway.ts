@@ -232,7 +232,8 @@ export class GatewayTokenSource {
     };
     if (this.cfg.authHeader) headers[this.cfg.authHeader.name] = this.cfg.authHeader.value;
     if (method === 'POST') headers['Content-Type'] = 'application/json';
-    return this.fetchFn(t.url, { method, headers, body: method === 'POST' ? '{}' : undefined });
+    // fetch drops only Authorization on a cross-origin redirect, not the key header.
+    return this.fetchFn(t.url, { method, headers, body: method === 'POST' ? '{}' : undefined, redirect: 'error' });
   }
 }
 

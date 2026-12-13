@@ -52,6 +52,28 @@ describe('gatewayFromEnv', () => {
   });
 });
 
+describe('API Connect token call', () => {
+  it('refuses a redirect, so the key header cannot follow one elsewhere', async () => {
+    const inits: any[] = [];
+    const fn = (async (_url: any, init: any) => {
+      inits.push(init);
+      return new Response('{"access_token":"t","expires_in":3600}');
+    }) as unknown as typeof fetch;
+    const cfg = gatewayFromEnv({
+      LM_API_URL: 'https://apim/lm/santaba/rest',
+      LM_AUTH_HEADER: `${KEY}: k`,
+      LM_GATEWAY_TOKEN_URL: 'https://apim/token',
+      LM_GATEWAY_USERNAME: 'u',
+      LM_GATEWAY_PASSWORD: 'p',
+    })!;
+    expect(await new GatewayTokenSource(cfg, fn).get()).toBe('t');
+    expect(inits).toHaveLength(1);
+    expect(inits[0].headers.Authorization).toBe(basicUP);
+    expect(inits[0].headers[KEY]).toBe('k');
+    expect(inits[0].redirect).toBe('error');
+  });
+});
+
 describe('Entra ID (LM_GATEWAY_SCOPE)', () => {
   const cfg = gatewayFromEnv({
     LM_API_URL: 'https://apim/lm/santaba/rest',
