@@ -210,7 +210,7 @@ export class GatewayTokenSource {
     }
   }
 
-  private call(method: 'GET' | 'POST'): Promise<Response> {
+  private async call(method: 'GET' | 'POST'): Promise<Response> {
     const t = this.cfg.token!;
     if (t.scope) {
       return this.fetchFn(t.url, {
@@ -232,9 +232,59 @@ export class GatewayTokenSource {
     };
     if (this.cfg.authHeader) headers[this.cfg.authHeader.name] = this.cfg.authHeader.value;
     if (method === 'POST') headers['Content-Type'] = 'application/json';
-    // fetch drops only Authorization on a cross-origin redirect, not the key header.
-    return this.fetchFn(t.url, { method, headers, body: method === 'POST' ? '{}' : undefined, redirect: 'error' });
+    // fetch drops only Authorization on a cross-origin redirect, not the key header, so
+    // redirects are followed here, and only on the token URL's own origin.
+    const init: RequestInit = { method, headers, body: method === 'POST' ? '{}' : undefined, redirect: 'manual' };
+    const url = new URL(t.url);
+    const res = await this.fetchFn(url.toString(), init);
+    return followSameOriginRedirects(this.fetchFn, url, res, init, url.origin, `gateway token call ${t.url}`);
   }
+}
+
+/** The most redirects followed for one request. */
+const MAX_REDIRECTS = 5;
+
+/**
+ * Follows the redirects of a request sent with redirect: 'manual', only while they stay
+ * on origin, so the gateway key and credentials go nowhere else. As fetch does, a 303,
+ * or a 301/302 after a POST, continues as a GET without a body. A 3xx without a
+ * Location is returned as it is. what names the request in errors.
+ */
+export async function followSameOriginRedirects(
+  fetchFn: typeof fetch,
+  url: URL,
+  response: Response,
+  init: RequestInit,
+  origin: string,
+  what: string,
+): Promise<Response> {
+  for (let hops = 0; response.status >= 300 && response.status < 400; hops++) {
+    const location = response.headers.get('location');
+    if (!location) return response;
+    await response.body?.cancel();
+    let next: URL;
+    try {
+      next = new URL(location, url);
+    } catch {
+      throw new Error(`${what} answered HTTP ${response.status} with an invalid Location; not followed`);
+    }
+    if (next.origin !== origin) {
+      throw new Error(
+        `${what} answered HTTP ${response.status} pointing to ${next.origin}${next.pathname}; not followed (the gateway sign-in is only sent to ${origin})`,
+      );
+    }
+    if (hops >= MAX_REDIRECTS) {
+      throw new Error(`${what} was redirected more than ${MAX_REDIRECTS} times; not followed`);
+    }
+    if (response.status === 303 || ((response.status === 301 || response.status === 302) && init.method === 'POST')) {
+      const headers = { ...(init.headers as Record<string, string>) };
+      delete headers['Content-Type'];
+      init = { ...init, method: 'GET', body: undefined, headers };
+    }
+    url = next;
+    response = await fetchFn(url.toString(), init);
+  }
+  return response;
 }
 
 function hint(status: number, cfg: GatewayConfig): string {
