@@ -1126,8 +1126,8 @@ const ALL_LOGICMONITOR_TOOLS: Tool[] = [
       '\n- deviceDataSourceId: From "get\\_resource\\_datasource" or "list\\_resource\\_datasources"' +
       '\n- instanceId: From "list\\_resource\\_instances"' +
       '\n- datapoints: Comma-separated metric names (e.g., "CPUBusyPercent,MemoryUsedPercent")' +
-      '\n- start/end: Time range in epoch milliseconds (not seconds!), start time must be before current time' +
-      '\n\n**Example:** Get last hour CPU data: start=Date.now()-3600000, end=Date.now() ' +
+      '\n- start/end: Time range in epoch seconds (a value in milliseconds is converted); start must be before the current time' +
+      '\n\n**Example:** Get last hour CPU data: start=now-3600, end=now, both in epoch seconds ' +
       '\n\n**Time range tips:** If omitted, returns last 2 hours. Max range: 1 year. Use shorter ranges for better performance. ' +
       '\n\n**Related tools:** "list\\_resource\\_datasources", "list\\_resource\\_instances".',
     annotations: {
@@ -1155,11 +1155,11 @@ const ALL_LOGICMONITOR_TOOLS: Tool[] = [
         },
         start: {
           type: 'number',
-          description: 'Start time (epoch milliseconds), start time must be before current time',
+          description: 'Start time in epoch seconds (milliseconds are converted); must be before the current time',
         },
         end: {
           type: 'number',
-          description: 'End time (epoch milliseconds)',
+          description: 'End time in epoch seconds (milliseconds are converted)',
         },
         format: {
           type: 'string',
