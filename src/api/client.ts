@@ -15,6 +15,7 @@ import {
   gatewayFromEnv,
   sharedGatewayTokenSource,
 } from './gateway.js';
+import { TRACE_HEADER, debugEnabled, debugLog, headerSummary, newTrace, subscribeConnections, takeConn } from './diag.js';
 
 export interface LogicMonitorConfig {
   company: string;
@@ -131,6 +132,18 @@ export class LogicMonitorClient {
       headers['Content-Type'] = 'application/json';
     }
 
+    // Diagnostics (LM_DEBUG_GATEWAY): tag the request so its TCP connection
+    // can be found, and ask Azure API Management for a policy trace; APIM
+    // answers with Ocp-Apim-Trace-Location only when the subscription allows
+    // tracing, and ignores the header otherwise.
+    const diag = !!this.gateway && debugEnabled();
+    const trace = diag ? newTrace() : '';
+    if (diag) {
+      subscribeConnections();
+      headers[TRACE_HEADER] = trace;
+      headers['Ocp-Apim-Trace'] = 'true';
+    }
+
     // Setup timeout with AbortController
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), this.timeout);
@@ -173,6 +186,9 @@ export class LogicMonitorClient {
       response = await fetch(url.toString(), options);
       if (this.gateway) {
         response = await followSameOriginRedirects(fetch, url, response, options, new URL(this.baseUrl).origin, 'API gateway');
+      }
+      if (diag) {
+        this.logGatewayCall(method, path, params, response, Date.now() - startTime, trace, gatewayBearer, !retryOn401);
       }
       if (response.status === 401 && gatewayBearer && retryOn401) {
         // The gateway refused its token (revoked or expired early): sign in again once,
@@ -255,6 +271,19 @@ export class LogicMonitorClient {
         timeout: isTimeout,
         error: error instanceof Error ? error.message : String(error),
       });
+      if (diag) {
+        debugLog('LM gateway call failed', {
+          method,
+          path,
+          params,
+          duration_ms: duration,
+          timeout: isTimeout,
+          error: error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300),
+          conn: takeConn(trace),
+          token: gatewayBearer ? this.gatewayToken?.describe(gatewayBearer) : undefined,
+          retry: !retryOn401,
+        });
+      }
 
       if (isTimeout) {
         throw new Error(`Request timeout after ${this.timeout}ms: ${method} ${path}`);
@@ -267,6 +296,34 @@ export class LogicMonitorClient {
     }
 
     return data;
+  }
+
+  /**
+   * Diagnostics (LM_DEBUG_GATEWAY): one line per call through the gateway,
+   * success or not, with the response headers, the connection that carried
+   * it and the gateway token's age. See diag.ts.
+   */
+  private logGatewayCall(
+    method: string,
+    path: string,
+    params: Record<string, string | number | boolean> | undefined,
+    response: Response,
+    duration_ms: number,
+    trace: string,
+    gatewayBearer: string,
+    retry: boolean,
+  ): void {
+    debugLog('LM gateway call', {
+      method,
+      path,
+      params,
+      status: response.status,
+      duration_ms,
+      conn: takeConn(trace),
+      headers: headerSummary(response.headers),
+      token: gatewayBearer ? this.gatewayToken?.describe(gatewayBearer) : undefined,
+      retry,
+    });
   }
 
   /**
