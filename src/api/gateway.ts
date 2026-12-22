@@ -19,6 +19,8 @@
  * used for links in results.
  */
 
+import { debugLog, fingerprint, jwtTimes } from './diag.js';
+
 export interface GatewayConfig {
   apiUrl: string;
   portalUrl: string;
@@ -121,12 +123,39 @@ export class GatewayTokenSource {
   private failWait = 0;
   private fails = 0;
   private shortWarned = false;
+  // Diagnostics (LM_DEBUG_GATEWAY): when the token was fetched, when it
+  // expires, and how many have been fetched by this source.
+  private fetchedAt = 0;
+  private expiresAt = 0;
+  private fetchCount = 0;
 
   constructor(
     private readonly cfg: GatewayConfig,
     private readonly fetchFn: typeof fetch = fetch,
     private readonly now: () => number = Date.now,
   ) {}
+
+  /**
+   * What the diagnostics log about the token tok on each call: a fingerprint,
+   * its age and time to expiry, how many tokens this source has fetched, and
+   * whether tok replaced a rejected one. Never the token.
+   */
+  describe(tok: string): Record<string, unknown> {
+    const now = this.now();
+    const current = tok === this.token;
+    const jwt = jwtTimes(tok);
+    return {
+      fp: fingerprint(tok),
+      current,
+      age_s: current && this.fetchedAt ? Math.round((now - this.fetchedAt) / 1000) : undefined,
+      expires_in_s: current && this.expiresAt ? Math.round((this.expiresAt - now) / 1000) : undefined,
+      refresh_in_s: current && this.refreshAt ? Math.round((this.refreshAt - now) / 1000) : undefined,
+      replacement: current && this.replacedAt !== undefined,
+      fetch_count: this.fetchCount,
+      jwt_exp_in_s: jwt?.exp ? Math.round(jwt.exp - now / 1000) : undefined,
+      jwt_iat_age_s: jwt?.iat ? Math.round(now / 1000 - jwt.iat) : undefined,
+    };
+  }
 
   async get(): Promise<string> {
     const now = this.now();
@@ -143,8 +172,14 @@ export class GatewayTokenSource {
    * sooner than they say, or a revoked token) gets a new token as usual.
    */
   async rejected(tok: string): Promise<string | undefined> {
+    const held = this.replacedAt !== undefined && this.now() - this.replacedAt < REPLACEMENT_HOLD_MS;
+    debugLog('gateway token rejected by the gateway', {
+      ...this.describe(tok),
+      already_replaced: this.token !== tok,
+      replacement_hold: this.token === tok && held,
+    });
     if (this.token !== tok) return this.get();
-    if (this.replacedAt !== undefined && this.now() - this.replacedAt < REPLACEMENT_HOLD_MS) return undefined;
+    if (held) return undefined;
     this.token = '';
     return this.fetch(true);
   }
@@ -199,6 +234,18 @@ export class GatewayTokenSource {
       this.replacedAt = replacement ? done : undefined;
       this.failErr = undefined;
       this.fails = 0;
+      this.fetchedAt = done;
+      this.expiresAt = expiresAt;
+      this.fetchCount++;
+      debugLog('gateway token fetched', {
+        fp: fingerprint(token),
+        lifetime_s: Math.round((expiresAt - done) / 1000),
+        refresh_in_s: Math.round((this.refreshAt - done) / 1000),
+        took_ms: done - now,
+        replacement,
+        fetch_count: this.fetchCount,
+        jwt: jwtTimes(token),
+      });
       return token;
     } catch (e) {
       // The hold runs from the failure: a slow token API can take long to fail.
@@ -206,6 +253,13 @@ export class GatewayTokenSource {
       this.fails++;
       this.failedAt = this.now();
       this.failWait = failBackoffMs(e instanceof GatewayTokenError ? e.status : 0, this.fails);
+      debugLog('gateway token fetch failed', {
+        status: e instanceof GatewayTokenError ? e.status : undefined,
+        error: this.failErr.message.slice(0, 300),
+        fails: this.fails,
+        hold_s: Math.round(this.failWait / 1000),
+        replacement,
+      });
       throw this.failErr;
     }
   }
